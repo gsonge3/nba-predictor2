@@ -1,8 +1,10 @@
 """Shared code for the NBA predictor: data, features, models, predictions, track record."""
+import json
 import math
 import os
 import pickle
-from datetime import date, datetime
+import time
+from datetime import date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -16,6 +18,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE, "games_all.csv")
 STATE_FILE = os.path.join(BASE, "model_state.pkl")
 LOG_FILE = os.path.join(BASE, "predictions_log.csv")
+SCHEDULE_FILE = os.path.join(BASE, "schedule.json")
 
 # ---------------- Settings you can play with ----------------
 MARGIN_CAP = 25          # in Elo updates, a blowout counts as at most this many points
@@ -38,6 +41,16 @@ def season_label(d):
     """The NBA season a date belongs to, e.g. Dec 2026 -> '2026-27'."""
     y = d.year if d.month >= 10 else d.year - 1
     return f"{y}-{str(y + 1)[-2:]}"
+
+
+def nba_today():
+    """Today's date on the NBA's clock (US Eastern). Web servers run on UTC, which is a day ahead
+    of the US every evening, so we can't just use date.today() there."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")).date()
+    except Exception:
+        return date.today()
 
 
 def update_data():
@@ -330,12 +343,12 @@ def predict_game(state, home, away, game_date):
 # =====================================================================
 # Schedule
 # =====================================================================
-def fetch_schedule(d, id_to_abbr):
+def fetch_schedule(d, id_to_abbr, timeout=30):
     """Games on a date as (home_abbr, away_abbr, status_text). Raises if the service can't be reached."""
     games, err = [], None
     try:
         from nba_api.stats.endpoints import scoreboardv2
-        hdr = scoreboardv2.ScoreboardV2(game_date=d.strftime("%m/%d/%Y"), timeout=30).get_data_frames()[0]
+        hdr = scoreboardv2.ScoreboardV2(game_date=d.strftime("%m/%d/%Y"), timeout=timeout).get_data_frames()[0]
         for _, r in hdr.iterrows():
             h = id_to_abbr.get(int(r["HOME_TEAM_ID"]))
             a = id_to_abbr.get(int(r["VISITOR_TEAM_ID"]))
@@ -346,7 +359,7 @@ def fetch_schedule(d, id_to_abbr):
     if games:
         return games
 
-    if d == date.today():          # backup source: the live scoreboard (today only)
+    if d == nba_today():           # backup source: the live scoreboard (today only)
         try:
             from nba_api.live.nba.endpoints import scoreboard
             sb = scoreboard.ScoreBoard()
@@ -361,6 +374,42 @@ def fetch_schedule(d, id_to_abbr):
     if not games and err:
         raise RuntimeError(err)
     return games
+
+
+def save_schedule(days=10):
+    """Run this on YOUR computer (NBA.com answers there). Saves the next few days of games to
+    schedule.json so the online app can show them without calling NBA.com itself."""
+    raw = load_raw()
+    latest = raw[raw["SEASON"] == raw["SEASON"].max()]
+    id_to_abbr = dict(zip(latest["TEAM_ID"].astype(int), latest["TEAM_ABBREVIATION"]))
+    start = nba_today()
+    out, last_err = {}, None
+    for i in range(days):
+        d = start + timedelta(days=i)
+        try:
+            out[d.isoformat()] = [list(x) for x in fetch_schedule(d, id_to_abbr, timeout=20)]
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(1)
+    n_days = sum(1 for v in out.values() if v)
+    if n_days == 0:       # don't overwrite a good file with an empty one
+        raise RuntimeError(last_err or f"no games found in the next {days} days")
+    with open(SCHEDULE_FILE, "w") as f:
+        json.dump({"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"), "games": out}, f)
+    return n_days
+
+
+def load_saved_schedule(d):
+    """(games, saved_at) from schedule.json, or (None, None) if that date isn't in the file."""
+    try:
+        with open(SCHEDULE_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return None, None
+    games = data.get("games", {}).get(d.isoformat())
+    if games is None:
+        return None, None
+    return [tuple(x) for x in games], data.get("saved_at")
 
 
 # =====================================================================

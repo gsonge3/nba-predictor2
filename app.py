@@ -33,7 +33,11 @@ def get_results(mtime):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def get_schedule(day_iso, id_items):
-    return nbalib.fetch_schedule(date.fromisoformat(day_iso), dict(id_items))
+    d = date.fromisoformat(day_iso)
+    saved, saved_at = nbalib.load_saved_schedule(d)     # schedule.json first (works on web hosts)
+    if saved is not None:
+        return saved, saved_at
+    return nbalib.fetch_schedule(d, dict(id_items), timeout=10), None   # otherwise try NBA.com live
 
 
 state_mtime = os.path.getmtime(nbalib.STATE_FILE) if os.path.exists(nbalib.STATE_FILE) else 0
@@ -99,16 +103,18 @@ tab_games, tab_match, tab_record, tab_teams = st.tabs(
 
 # ---------------- Games tab ----------------
 with tab_games:
-    day = st.date_input("Date", value=date.today(), key="games_date")
-    games_list, err = [], None
+    day = st.date_input("Date", value=nbalib.nba_today(), key="games_date")
+    games_list, err, saved_at = [], None, None
     try:
-        games_list = get_schedule(day.isoformat(), tuple(sorted(id_to_abbr.items())))
+        games_list, saved_at = get_schedule(day.isoformat(), tuple(sorted(id_to_abbr.items())))
     except Exception as e:
         err = str(e)
+    if saved_at:
+        st.caption(f"Schedule saved on {saved_at}.")
 
     if err:
-        st.warning("Couldn't load the schedule automatically. You can still use the "
-                   "'Any matchup' tab to pick teams yourself.  Details: " + err)
+        st.warning("This date isn't in the saved schedule and NBA.com couldn't be reached. "
+                   "Pick another date, or use the 'Any matchup' tab to choose teams yourself.")
     elif not games_list:
         st.info("No games found for this date. Try another date, or use the 'Any matchup' tab.")
 
@@ -129,7 +135,7 @@ with tab_games:
         to_save.append(show_prediction(home, away, day, status))
 
     if to_save:
-        if day < date.today():
+        if day < nbalib.nba_today():
             st.caption("Predictions for past dates can't be saved to the track record.")
         elif st.button("Save these predictions to my track record", key="save_games"):
             n = nbalib.save_predictions(to_save)
@@ -143,12 +149,12 @@ with tab_match:
     fmt = lambda a: f"{team_name(a)} ({a})"
     m_home = c1.selectbox("Home team", abbrs, format_func=fmt, key="m_home")
     m_away = c2.selectbox("Away team", abbrs, index=1, format_func=fmt, key="m_away")
-    m_day = c3.date_input("Game date", value=date.today(), key="m_date")
+    m_day = c3.date_input("Game date", value=nbalib.nba_today(), key="m_date")
     if m_home == m_away:
         st.warning("Pick two different teams.")
     else:
         p = show_prediction(m_home, m_away, m_day)
-        if m_day < date.today() or nbalib.is_played(results, m_day, m_home, m_away):
+        if m_day < nbalib.nba_today() or nbalib.is_played(results, m_day, m_home, m_away):
             st.caption("This game may already be in the data, so it can't be saved to the track record.")
         elif st.button("Save this prediction to my track record", key="save_match"):
             nbalib.save_predictions([p])
