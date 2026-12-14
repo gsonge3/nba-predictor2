@@ -20,10 +20,13 @@ def get_state(mtime):
     """Load the saved model. If it's missing or unreadable (for example a web host running a
     different Python or scikit-learn version), train a fresh one from games_all.csv."""
     try:
-        return nbalib.load_state()
+        s = nbalib.load_state()
+        if "retro" in s:        # older saved models don't have the past-game estimates
+            return s
     except Exception:
-        with st.spinner("Setting up the model for the first time (about 30 seconds)..."):
-            return nbalib.train_final()
+        pass
+    with st.spinner("Setting up the model (about 30 seconds)..."):
+        return nbalib.train_final()
 
 
 @st.cache_data
@@ -102,39 +105,65 @@ def show_prediction(home, away, day, status=""):
     return p
 
 
+def show_finished(home, away, day, row=None):
+    """A finished game: first whether the prediction was right (green/red), then the final score."""
+    pred = nbalib.past_prediction(state, home, away, day)
+    with st.container(border=True):
+        c1, c2 = st.columns([2, 4])
+        c1.markdown(f"**{team_name(away)}**  \n@ **{team_name(home)}**")
+        if row is None:
+            c2.markdown("Game finished. The final score isn't in the data yet.")
+            return
+        home_won = row["home_pts"] > row["away_pts"]
+        if pred is not None:
+            picked = home if pred["pred_margin"] > 0 else away
+            pct = max(pred["p_home"], 1 - pred["p_home"]) * 100
+            if (pred["pred_margin"] > 0) == home_won:
+                c2.markdown(f":green[**Prediction correct**] (picked {picked}, {pct:.0f}%)")
+            else:
+                c2.markdown(f":red[**Prediction incorrect**] (picked {picked}, {pct:.0f}%)")
+        c2.markdown(f"**Final:** {away} {int(row['away_pts'])} - {home} {int(row['home_pts'])}")
+        if pred is not None:
+            note = ("Saved before the game." if pred["source"] == "saved" else
+                    "Estimate from data available before the game, by a model trained on earlier "
+                    "seasons only. Not part of your track record.")
+            c2.caption(f"Predicted score: {away} {pred['pred_away']:.0f} - {home} {pred['pred_home']:.0f}. {note}")
+
+
 tab_games, tab_match, tab_record, tab_teams = st.tabs(
     ["Games", "Any matchup", "Track record", "Team ratings"])
 
 # ---------------- Games tab ----------------
 with tab_games:
     day = st.date_input("Date", value=nbalib.nba_today(), key="games_date")
+    # Finished games come straight from the data, so past dates work without any schedule lookup
+    finished = results[results["game_date"] == pd.Timestamp(day)]
     games_list, err, saved_at = [], None, None
-    try:
-        games_list, saved_at = get_schedule(day.isoformat(), tuple(sorted(id_to_abbr.items())))
-    except Exception as e:
-        err = str(e)
+    if not (len(finished) and day < nbalib.nba_today()):
+        try:
+            games_list, saved_at = get_schedule(day.isoformat(), tuple(sorted(id_to_abbr.items())))
+        except Exception as e:
+            err = str(e)
     if saved_at:
         st.caption(f"Schedule saved on {saved_at}.")
 
-    if err:
+    if err and not len(finished):
         st.warning("This date isn't in the saved schedule and NBA.com couldn't be reached. "
                    "Pick another date, or use the 'Any matchup' tab to choose teams yourself.")
-    elif not games_list:
+    elif not games_list and not len(finished) and not err:
         st.info("No games found for this date. Try another date, or use the 'Any matchup' tab.")
 
+    for _, r in finished.iterrows():
+        if r["home"] in state["teams"] and r["away"] in state["teams"]:
+            show_finished(r["home"], r["away"], day, r)
+
+    played = set(zip(finished["home"], finished["away"]))
     to_save = []
     for home, away, status in games_list:
-        if home not in state["teams"] or away not in state["teams"]:
+        if home not in state["teams"] or away not in state["teams"] or (home, away) in played:
             continue
-        if "final" in status.lower() or nbalib.is_played(results, day, home, away):
-            row = results[(results["game_date"] == pd.Timestamp(day))
-                          & (results["home"] == home) & (results["away"] == away)]
-            with st.container(border=True):
-                text = f"**{team_name(away)}** @ **{team_name(home)}**: game finished"
-                if len(row):
-                    r = row.iloc[0]
-                    text += f"  ({away} {int(r['away_pts'])} - {home} {int(r['home_pts'])})"
-                st.markdown(text)
+        if "final" in status.lower():      # finished, but the result isn't in the data yet
+            show_finished(home, away, day)
             continue
         to_save.append(show_prediction(home, away, day, status))
 
@@ -157,12 +186,17 @@ with tab_match:
     if m_home == m_away:
         st.warning("Pick two different teams.")
     else:
-        p = show_prediction(m_home, m_away, m_day)
-        if m_day < nbalib.nba_today() or nbalib.is_played(results, m_day, m_home, m_away):
-            st.caption("This game may already be in the data, so it can't be saved to the track record.")
-        elif st.button("Save this prediction to my track record", key="save_match"):
-            nbalib.save_predictions([p])
-            st.success("Saved.")
+        done_row = results[(results["game_date"] == pd.Timestamp(m_day))
+                           & (results["home"] == m_home) & (results["away"] == m_away)]
+        if len(done_row):
+            show_finished(m_home, m_away, m_day, done_row.iloc[0])
+        else:
+            p = show_prediction(m_home, m_away, m_day)
+            if m_day < nbalib.nba_today():
+                st.caption("This date is in the past, so it can't be saved to the track record.")
+            elif st.button("Save this prediction to my track record", key="save_match"):
+                nbalib.save_predictions([p])
+                st.success("Saved.")
 
 # ---------------- Track record tab ----------------
 with tab_record:
@@ -188,10 +222,24 @@ with tab_record:
         show["Actual"] = show.apply(
             lambda r: f"{r['away']} {int(r['away_pts'])} - {r['home']} {int(r['home_pts'])}"
             if r["played"] else "pending", axis=1)
-        show["Pick right?"] = show["correct"].map({1.0: "yes", 0.0: "no"}).fillna("")
+        show["Prediction"] = show["correct"].map({1.0: "Correct", 0.0: "Incorrect"}).fillna("")
         show["Home win %"] = (show["p_home"] * 100).round(0)
-        st.dataframe(show[["game_date", "Predicted", "Actual", "Pick right?", "Home win %"]],
-                     hide_index=True)
+        table = show[["game_date", "Prediction", "Actual", "Predicted", "Home win %"]].rename(
+            columns={"game_date": "Date", "Actual": "Final score"})
+
+        def color_verdict(v):
+            if v == "Correct":
+                return "color: green; font-weight: bold"
+            if v == "Incorrect":
+                return "color: red; font-weight: bold"
+            return ""
+
+        try:
+            styler = table.style
+            paint = getattr(styler, "map", None) or styler.applymap
+            st.dataframe(paint(color_verdict, subset=["Prediction"]), hide_index=True)
+        except Exception:
+            st.dataframe(table, hide_index=True)
 
 # ---------------- Team ratings tab ----------------
 with tab_teams:

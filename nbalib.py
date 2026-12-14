@@ -277,7 +277,27 @@ def train_final():
                         "pf": tg["PTS"].tail(10).tolist(),
                         "pa": tg["PA"].tail(10).tolist()}
 
+    # "Would the model have called it?" for finished games. Each season is predicted by a model
+    # trained only on EARLIER seasons, with pre-game features, so it can't have seen the result.
+    retro_parts = []
+    for s in sorted(games["SEASON_H"].unique()):
+        hist = games[(games["SEASON_H"] < s) & (games["SEASON_H"] != WARMUP_SEASON)]
+        if s <= TUNE_SEASON or len(hist) < 500:
+            continue
+        mm, tm, sg = fit_models(hist)
+        part = games[games["SEASON_H"] == s]
+        mar = mm.predict(part[MARGIN_FEATURES])
+        tot = tm.predict(part[TOTAL_FEATURES])
+        retro_parts.append(pd.DataFrame({
+            "game_date": part["GAME_DATE_H"].dt.normalize().values,
+            "home": part["TEAM_ABBREVIATION_H"].values, "away": part["TEAM_ABBREVIATION_A"].values,
+            "pred_margin": mar, "pred_total": tot,
+            "pred_home": (tot + mar) / 2, "pred_away": (tot - mar) / 2,
+            "p_home": ndtr(mar / sg)}))
+    retro = pd.concat(retro_parts, ignore_index=True) if retro_parts else None
+
     state = {
+        "retro": retro,
         "margin_model": margin_model, "total_model": total_model, "sigma": sigma,
         "elo": elo, "K": K, "edge": edge, "league_pf": league_pf,
         "teams": teams, "last_date": last_date, "recent": recent,
@@ -435,6 +455,30 @@ def results_table():
 def is_played(results, d, home, away):
     m = (results["game_date"] == pd.Timestamp(d)) & (results["home"] == home) & (results["away"] == away)
     return bool(m.any())
+
+
+def past_prediction(state, home, away, d):
+    """The prediction for a finished game: your saved one if there is one, otherwise the model's
+    pre-game estimate. Returns a dict (with a 'source' of 'saved' or 'estimate') or None."""
+    d = pd.Timestamp(d).normalize()
+    log = load_log()
+    if len(log):
+        dates = pd.to_datetime(log["game_date"]).dt.normalize()
+        m = log[(dates == d) & (log["home"] == home) & (log["away"] == away)]
+        if len(m):
+            r = m.iloc[-1]
+            return {"pred_home": float(r["pred_home"]), "pred_away": float(r["pred_away"]),
+                    "pred_margin": float(r["pred_margin"]), "p_home": float(r["p_home"]),
+                    "source": "saved"}
+    retro = state.get("retro")
+    if retro is not None:
+        m = retro[(retro["game_date"] == d) & (retro["home"] == home) & (retro["away"] == away)]
+        if len(m):
+            r = m.iloc[0]
+            return {"pred_home": float(r["pred_home"]), "pred_away": float(r["pred_away"]),
+                    "pred_margin": float(r["pred_margin"]), "p_home": float(r["p_home"]),
+                    "source": "estimate"}
+    return None
 
 
 def save_predictions(preds):
