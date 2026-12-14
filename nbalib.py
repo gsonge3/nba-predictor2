@@ -43,6 +43,11 @@ def season_label(d):
     return f"{y}-{str(y + 1)[-2:]}"
 
 
+def is_hosted():
+    """True when running on Streamlit Community Cloud (it mounts your repo under /mount/src)."""
+    return BASE.replace("\\", "/").startswith("/mount/src")
+
+
 def nba_today():
     """Today's date on the NBA's clock (US Eastern). Web servers run on UTC, which is a day ahead
     of the US every evening, so we can't just use date.today() there."""

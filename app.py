@@ -56,9 +56,13 @@ with st.sidebar:
     st.write(f"Trained on {state['n_games']:,} games")
     st.write(f"Data through {state['trained_through']:%b %d, %Y}")
     st.write(f"Elo settings: K={state['K']}, home edge={state['edge']}")
-    st.caption("Click below to pull the newest games and retrain. Takes under a minute.")
+    hosted = nbalib.is_hosted()
+    if hosted:
+        st.caption("Game data and schedule are updated by the app's owner every few days.")
+    else:
+        st.caption("Click below to pull the newest games and retrain. Takes under a minute.")
     refreshed = False
-    if st.button("Refresh data and retrain"):
+    if (not hosted) and st.button("Refresh data and retrain"):
         with st.spinner("Pulling the latest games and retraining..."):
             try:
                 nbalib.update_data()
