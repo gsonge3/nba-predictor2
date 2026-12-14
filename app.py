@@ -10,14 +10,20 @@ st.set_page_config(page_title="NBA Score Predictor", layout="wide")
 st.title("NBA Score Predictor")
 
 # ---------------- Load the trained model ----------------
-if not os.path.exists(nbalib.STATE_FILE):
-    st.error("No trained model found yet. In Command Prompt, in this folder, run:  py train.py")
+if not os.path.exists(nbalib.DATA_FILE):
+    st.error("games_all.csv not found. Put it in the same folder as app.py.")
     st.stop()
 
 
 @st.cache_resource
 def get_state(mtime):
-    return nbalib.load_state()
+    """Load the saved model. If it's missing or unreadable (for example a web host running a
+    different Python or scikit-learn version), train a fresh one from games_all.csv."""
+    try:
+        return nbalib.load_state()
+    except Exception:
+        with st.spinner("Setting up the model for the first time (about 30 seconds)..."):
+            return nbalib.train_final()
 
 
 @st.cache_data
@@ -30,7 +36,8 @@ def get_schedule(day_iso, id_items):
     return nbalib.fetch_schedule(date.fromisoformat(day_iso), dict(id_items))
 
 
-state = get_state(os.path.getmtime(nbalib.STATE_FILE))
+state_mtime = os.path.getmtime(nbalib.STATE_FILE) if os.path.exists(nbalib.STATE_FILE) else 0
+state = get_state(state_mtime)
 results = get_results(os.path.getmtime(nbalib.DATA_FILE))
 id_to_abbr = {info["id"]: abbr for abbr, info in state["teams"].items()}
 
