@@ -1,0 +1,191 @@
+import os
+from datetime import date
+
+import pandas as pd
+import streamlit as st
+
+import nbalib
+
+st.set_page_config(page_title="NBA Score Predictor", layout="wide")
+st.title("NBA Score Predictor")
+
+# ---------------- Load the trained model ----------------
+if not os.path.exists(nbalib.STATE_FILE):
+    st.error("No trained model found yet. In Command Prompt, in this folder, run:  py train.py")
+    st.stop()
+
+
+@st.cache_resource
+def get_state(mtime):
+    return nbalib.load_state()
+
+
+@st.cache_data
+def get_results(mtime):
+    return nbalib.results_table()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_schedule(day_iso, id_items):
+    return nbalib.fetch_schedule(date.fromisoformat(day_iso), dict(id_items))
+
+
+state = get_state(os.path.getmtime(nbalib.STATE_FILE))
+results = get_results(os.path.getmtime(nbalib.DATA_FILE))
+id_to_abbr = {info["id"]: abbr for abbr, info in state["teams"].items()}
+
+
+def team_name(abbr):
+    return state["teams"].get(abbr, {}).get("name", abbr)
+
+
+# ---------------- Sidebar ----------------
+with st.sidebar:
+    st.header("Model")
+    st.write(f"Trained on {state['n_games']:,} games")
+    st.write(f"Data through {state['trained_through']:%b %d, %Y}")
+    st.write(f"Elo settings: K={state['K']}, home edge={state['edge']}")
+    st.caption("Click below to pull the newest games and retrain. Takes under a minute.")
+    refreshed = False
+    if st.button("Refresh data and retrain"):
+        with st.spinner("Pulling the latest games and retraining..."):
+            try:
+                nbalib.update_data()
+                nbalib.train_final()
+                refreshed = True
+            except Exception as e:
+                st.error(f"Refresh failed: {e}")
+    if refreshed:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+        st.rerun()
+
+
+# ---------------- Helpers ----------------
+def show_prediction(home, away, day, status=""):
+    p = nbalib.predict_game(state, home, away, day)
+    margin = p["pred_margin"]
+    fav = home if p["p_home"] >= 0.5 else away
+    fav_prob = max(p["p_home"], 1 - p["p_home"])
+    spread = f"{home} -{margin:.1f}" if margin > 0 else f"{away} -{abs(margin):.1f}"
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([2, 2, 2])
+        c1.markdown(f"**{team_name(away)}**  \n@ **{team_name(home)}**")
+        if status:
+            c1.caption(status)
+        c2.metric("Predicted score", f"{away} {p['pred_away']:.0f} - {home} {p['pred_home']:.0f}")
+        c3.markdown(f"**{fav}** to win, **{fav_prob * 100:.0f}%**")
+        c3.progress(fav_prob)
+        c3.caption(f"Spread: {spread}   |   Total: {p['pred_total']:.1f}")
+        notes = []
+        if p["rest_home"] == 1:
+            notes.append(f"{home} is on a back-to-back")
+        if p["rest_away"] == 1:
+            notes.append(f"{away} is on a back-to-back")
+        if notes:
+            c3.caption("Note: " + "; ".join(notes))
+    return p
+
+
+tab_games, tab_match, tab_record, tab_teams = st.tabs(
+    ["Games", "Any matchup", "Track record", "Team ratings"])
+
+# ---------------- Games tab ----------------
+with tab_games:
+    day = st.date_input("Date", value=date.today(), key="games_date")
+    games_list, err = [], None
+    try:
+        games_list = get_schedule(day.isoformat(), tuple(sorted(id_to_abbr.items())))
+    except Exception as e:
+        err = str(e)
+
+    if err:
+        st.warning("Couldn't load the schedule automatically. You can still use the "
+                   "'Any matchup' tab to pick teams yourself.  Details: " + err)
+    elif not games_list:
+        st.info("No games found for this date. Try another date, or use the 'Any matchup' tab.")
+
+    to_save = []
+    for home, away, status in games_list:
+        if home not in state["teams"] or away not in state["teams"]:
+            continue
+        if "final" in status.lower() or nbalib.is_played(results, day, home, away):
+            row = results[(results["game_date"] == pd.Timestamp(day))
+                          & (results["home"] == home) & (results["away"] == away)]
+            with st.container(border=True):
+                text = f"**{team_name(away)}** @ **{team_name(home)}**: game finished"
+                if len(row):
+                    r = row.iloc[0]
+                    text += f"  ({away} {int(r['away_pts'])} - {home} {int(r['home_pts'])})"
+                st.markdown(text)
+            continue
+        to_save.append(show_prediction(home, away, day, status))
+
+    if to_save:
+        if day < date.today():
+            st.caption("Predictions for past dates can't be saved to the track record.")
+        elif st.button("Save these predictions to my track record", key="save_games"):
+            n = nbalib.save_predictions(to_save)
+            st.success(f"Saved {n} predictions. They'll be graded after the games are played "
+                       "and you refresh the data.")
+
+# ---------------- Any matchup tab ----------------
+with tab_match:
+    abbrs = sorted(state["teams"], key=team_name)
+    c1, c2, c3 = st.columns(3)
+    fmt = lambda a: f"{team_name(a)} ({a})"
+    m_home = c1.selectbox("Home team", abbrs, format_func=fmt, key="m_home")
+    m_away = c2.selectbox("Away team", abbrs, index=1, format_func=fmt, key="m_away")
+    m_day = c3.date_input("Game date", value=date.today(), key="m_date")
+    if m_home == m_away:
+        st.warning("Pick two different teams.")
+    else:
+        p = show_prediction(m_home, m_away, m_day)
+        if m_day < date.today() or nbalib.is_played(results, m_day, m_home, m_away):
+            st.caption("This game may already be in the data, so it can't be saved to the track record.")
+        elif st.button("Save this prediction to my track record", key="save_match"):
+            nbalib.save_predictions([p])
+            st.success("Saved.")
+
+# ---------------- Track record tab ----------------
+with tab_record:
+    log = nbalib.load_log()
+    if log.empty:
+        st.info("Nothing saved yet. On the Games tab, click 'Save these predictions' before tip-off, "
+                "then come back after the games (and a data refresh) to see how the model did.")
+    else:
+        graded = nbalib.score_log(log)
+        done = graded[graded["played"]]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Graded games", len(done))
+        if len(done):
+            c2.metric("Winner accuracy", f"{100 * done['correct'].mean():.1f}%")
+            c3.metric("Avg margin error", f"{done['margin_err'].mean():.1f} pts")
+            c4.metric("Avg score error (per team)", f"{done['score_err'].mean():.1f} pts")
+        st.caption(f"{int((~graded['played']).sum())} saved predictions are still waiting for results. "
+                   "Use 'Refresh data and retrain' after games finish.")
+        show = graded.copy()
+        show["game_date"] = show["game_date"].dt.strftime("%Y-%m-%d")
+        show["Predicted"] = show.apply(
+            lambda r: f"{r['away']} {r['pred_away']:.0f} - {r['home']} {r['pred_home']:.0f}", axis=1)
+        show["Actual"] = show.apply(
+            lambda r: f"{r['away']} {int(r['away_pts'])} - {r['home']} {int(r['home_pts'])}"
+            if r["played"] else "pending", axis=1)
+        show["Pick right?"] = show["correct"].map({1.0: "yes", 0.0: "no"}).fillna("")
+        show["Home win %"] = (show["p_home"] * 100).round(0)
+        st.dataframe(show[["game_date", "Predicted", "Actual", "Pick right?", "Home win %"]],
+                     hide_index=True)
+
+# ---------------- Team ratings tab ----------------
+with tab_teams:
+    rows = []
+    for abbr, rec in state["recent"].items():
+        rows.append({
+            "Team": team_name(abbr),
+            "Elo": round(state["elo"].get(abbr, 1500)),
+            "Avg margin, last 5": round(sum(rec["margins"][-5:]) / max(len(rec["margins"][-5:]), 1), 1),
+            "Pts scored, last 10": round(sum(rec["pf"]) / max(len(rec["pf"]), 1), 1),
+            "Pts allowed, last 10": round(sum(rec["pa"]) / max(len(rec["pa"]), 1), 1),
+        })
+    table = pd.DataFrame(rows).sort_values("Elo", ascending=False)
+    st.dataframe(table, hide_index=True)
