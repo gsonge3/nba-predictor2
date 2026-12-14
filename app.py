@@ -153,11 +153,26 @@ with tab_games:
     elif not games_list and not len(finished) and not err:
         st.info("No games found for this date. Try another date, or use the 'Any matchup' tab.")
 
+    played = set(zip(finished["home"], finished["away"]))
+    remaining = [g for g in games_list
+                 if g[0] in state["teams"] and g[1] in state["teams"]
+                 and (g[0], g[1]) not in played and "final" not in g[2].lower()]
+
+    if len(finished):
+        right, total, estimated = nbalib.day_record(state, results, day)
+        if total:
+            line = f"Daily record {day.month}/{day.day}: {right}/{total} {100 * right / total:.0f}%"
+            if remaining:
+                line += f"  ({len(remaining)} still to play)"
+            st.subheader(line)
+            if estimated:
+                st.caption(f"{estimated} of these {total} are pre-game estimates for games you didn't "
+                           "save before tip-off, so they aren't part of your track record.")
+
     for _, r in finished.iterrows():
         if r["home"] in state["teams"] and r["away"] in state["teams"]:
             show_finished(r["home"], r["away"], day, r)
 
-    played = set(zip(finished["home"], finished["away"]))
     to_save = []
     for home, away, status in games_list:
         if home not in state["teams"] or away not in state["teams"] or (home, away) in played:
@@ -213,6 +228,14 @@ with tab_record:
             c2.metric("Winner accuracy", f"{100 * done['correct'].mean():.1f}%")
             c3.metric("Avg margin error", f"{done['margin_err'].mean():.1f} pts")
             c4.metric("Avg score error (per team)", f"{done['score_err'].mean():.1f} pts")
+            daily = (done.groupby("game_date")
+                     .agg(right=("correct", "sum"), games=("correct", "count"))
+                     .reset_index().sort_values("game_date", ascending=False))
+            daily["Date"] = daily["game_date"].dt.strftime("%m/%d")
+            daily["Record"] = daily.apply(lambda r: f"{int(r['right'])}/{int(r['games'])}", axis=1)
+            daily["Win %"] = (100 * daily["right"] / daily["games"]).round(0).astype(int).astype(str) + "%"
+            st.subheader("Daily record (your saved predictions)")
+            st.dataframe(daily[["Date", "Record", "Win %"]], hide_index=True)
         st.caption(f"{int((~graded['played']).sum())} saved predictions are still waiting for results. "
                    "Use 'Refresh data and retrain' after games finish.")
         show = graded.copy()

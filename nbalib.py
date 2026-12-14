@@ -481,6 +481,20 @@ def past_prediction(state, home, away, d):
     return None
 
 
+def day_record(state, results, d):
+    """How the model did on one day's finished games: (right, total, how_many_were_estimates).
+    Uses your saved prediction for a game if there is one, otherwise the pre-game estimate."""
+    right = total = estimated = 0
+    for _, r in results[results["game_date"] == pd.Timestamp(d).normalize()].iterrows():
+        p = past_prediction(state, r["home"], r["away"], d)
+        if p is None:
+            continue
+        total += 1
+        right += int((p["pred_margin"] > 0) == (r["home_pts"] > r["away_pts"]))
+        estimated += int(p["source"] == "estimate")
+    return right, total, estimated
+
+
 def save_predictions(preds):
     new = pd.DataFrame(preds)
     new["logged_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
